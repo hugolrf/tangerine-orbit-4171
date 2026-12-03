@@ -1,0 +1,118 @@
+# Gera o pacote a partir do repositorio de origem (secret SOURCE_REPO, lido com a deploy key SOURCE_DEPLOY_KEY, somente leitura)
+# e publica um release Latest com pkg-<versao>.msi e manifest.json {version, url, sha256}.
+# Roda a mao: Actions > build > Run workflow, informando a versao.
+name: build
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Versao (X.Y.Z), maior que a do release Latest
+        required: true
+      ref:
+        description: Branch ou commit de origem
+        default: main
+permissions:
+  contents: write
+concurrency:
+  group: build
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Confere a versao
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw 'versao precisa ser X.Y.Z' }
+          $tags = gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate -q '.[].tag_name'
+          if ($tags -contains "v$env:VERSION") { throw "v$env:VERSION ja existe" }
+          $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" -q .tag_name
+          gh release download $latest -R $env:GITHUB_REPOSITORY -p manifest.json -O "$env:RUNNER_TEMP/atual.json"
+          $atual = (Get-Content "$env:RUNNER_TEMP/atual.json" -Raw | ConvertFrom-Json).version
+          if ($atual -and ([version]$env:VERSION -le [version]$atual)) { throw "versao precisa ser maior que $atual" }
+          "Latest hoje: $latest ($atual). Nova: $env:VERSION"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      # Saida completa vai para arquivo (repositorio publico); no log so o resumo, ou o fim do arquivo se falhar.
+      - name: Testes
+        shell: pwsh
+        working-directory: src
+        run: |
+          foreach ($p in Get-ChildItem tests -Directory) {
+            $log = Join-Path $env:RUNNER_TEMP "teste-$($p.Name).log"
+            dotnet test $p.FullName -c Release --nologo *> $log
+            $ok = $LASTEXITCODE -eq 0
+            $resumo = Select-String -Path $log -Pattern '(Failed|Passed|Skipped|Total|failed|succeeded|skipped|total):\s*\d+' | Select-Object -Last 1
+            "suite: " + ($resumo.Line -replace '\S+\.dll.*$', '').Trim()
+            if (-not $ok) { Get-Content $log -Tail 80; exit 1 }
+          }
+
+      - name: Pacote
+        shell: cmd
+        working-directory: src
+        env:
+          DOTNET: dotnet
+        run: |
+          call installer\build-windows.cmd %VERSION% > "%RUNNER_TEMP%\pacote.log" 2>&1
+          if errorlevel 1 (
+            powershell -NoProfile -Command "Get-Content $env:RUNNER_TEMP\pacote.log -Tail 80"
+            exit /b 1
+          )
+          echo pacote ok
+
+      - name: Confere segredos no pacote
+        shell: pwsh
+        working-directory: src
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-msi-secrets.ps1 -Msi "installer\out\DWSafer-$env:VERSION-x64.msi" -Extra installer\build\update
+          if ($LASTEXITCODE -ne 0) { throw 'achado no pacote; nao publica' }
+
+      - name: Publica
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "v$env:VERSION"
+          $dir = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'pub')
+          $pkg = Join-Path $dir "pkg-$env:VERSION.msi"
+          Copy-Item "src/installer/out/DWSafer-$env:VERSION-x64.msi" $pkg
+          $sha = (Get-FileHash $pkg -Algorithm SHA256).Hash.ToLowerInvariant()
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/pkg-$env:VERSION.msi"
+          $json = [ordered]@{ version = $env:VERSION; url = $url; sha256 = $sha } | ConvertTo-Json -Compress
+          [IO.File]::WriteAllText((Join-Path $dir 'manifest.json'), $json, [Text.UTF8Encoding]::new($false))
+          $commit = git -C src rev-parse --short=12 HEAD
+          gh release create $tag $pkg (Join-Path $dir 'manifest.json') -R $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
+            --title $tag --notes "pkg $env:VERSION (origem $commit)" --latest
+          if ($LASTEXITCODE -ne 0) { throw 'falha ao criar o release' }
+          "sha256 $sha"
+
+      - name: Confere o canal
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "v$env:VERSION"
+          $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" -q .tag_name
+          if ($latest -ne $tag) { throw "Latest e $latest, nao $tag" }
+          $m = Invoke-WebRequest "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/manifest.json" -UseBasicParsing
+          $raw = if ($m.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($m.Content) } else { $m.Content }
+          $man = $raw | ConvertFrom-Json
+          if ($man.version -ne $env:VERSION) { throw "manifest com versao $($man.version)" }
+          $baixado = Join-Path $env:RUNNER_TEMP 'baixado.msi'
+          Invoke-WebRequest $man.url -OutFile $baixado -UseBasicParsing
+          $sha = (Get-FileHash $baixado -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha -ne $man.sha256) { throw "SHA do MSI baixado ($sha) difere do manifest ($($man.sha256))" }
+          "canal ok: $tag Latest, manifest -> $($man.url), sha256 confere"
